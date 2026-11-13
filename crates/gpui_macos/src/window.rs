@@ -2254,6 +2254,13 @@ impl PlatformWindow for MacWindow {
             view_link.did_present();
         }
         let mut this = self.0.lock();
+        let (potential, current) = this.native_window().screen().map_or((1.0, 1.0), |screen| {
+            (
+                screen.maximumPotentialExtendedDynamicRangeColorComponentValue() as f32,
+                screen.maximumExtendedDynamicRangeColorComponentValue() as f32,
+            )
+        });
+        this.renderer.set_edr_headroom(potential, current);
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
