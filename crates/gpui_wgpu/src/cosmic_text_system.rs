@@ -28,14 +28,23 @@ struct FontKey {
     family: SharedString,
     features: FontFeatures,
     fallbacks: Option<FontFallbacks>,
+    // A family loaded as a fallback may hold faces a primary must not use
+    // (see `FamilyUse`), so the two are cached apart.
+    family_use: FamilyUse,
 }
 
 impl FontKey {
-    fn new(family: SharedString, features: FontFeatures, fallbacks: Option<FontFallbacks>) -> Self {
+    fn new(
+        family: SharedString,
+        features: FontFeatures,
+        fallbacks: Option<FontFallbacks>,
+        family_use: FamilyUse,
+    ) -> Self {
         Self {
             family,
             features,
             fallbacks,
+            family_use,
         }
     }
 }
@@ -193,12 +202,17 @@ impl PlatformTextSystem for CosmicTextSystem {
             font.family.clone(),
             font.features.clone(),
             font.fallbacks.clone(),
+            FamilyUse::Primary,
         );
         let candidates = if let Some(font_ids) = state.font_ids_by_family_cache.get(&key) {
             font_ids.as_slice()
         } else {
-            let font_ids =
-                state.load_family(&font.family, &font.features, font.fallbacks.as_ref())?;
+            let font_ids = state.load_family(
+                &font.family,
+                &font.features,
+                font.fallbacks.as_ref(),
+                FamilyUse::Primary,
+            )?;
             state.font_ids_by_family_cache.insert(key.clone(), font_ids);
             state.font_ids_by_family_cache[&key].as_ref()
         };
@@ -341,11 +355,13 @@ impl CosmicTextSystemState {
         name: &str,
         features: &FontFeatures,
         fallbacks: Option<&FontFallbacks>,
+        family_use: FamilyUse,
     ) -> Result<SmallVec<[FontId; 4]>> {
         let loaded_font_key = FontKey::new(
             SharedString::from(name.to_owned()),
             features.clone(),
             fallbacks.cloned(),
+            family_use,
         );
 
         // recurse with `fallbacks = None` so a fallback family cannot pull in
@@ -359,11 +375,13 @@ impl CosmicTextSystemState {
                         SharedString::from(fallback_name.clone()),
                         features.clone(),
                         None,
+                        FamilyUse::Fallback,
                     );
                     let fb_ids = if let Some(cached) = self.font_ids_by_family_cache.get(&fb_key) {
                         cached.clone()
                     } else {
-                        let loaded = self.load_family(fallback_name, features, None)?;
+                        let loaded =
+                            self.load_family(fallback_name, features, None, FamilyUse::Fallback)?;
                         self.font_ids_by_family_cache
                             .insert(fb_key.clone(), loaded.clone());
                         loaded
@@ -426,7 +444,13 @@ impl CosmicTextSystemState {
             // and emoji fonts often have no Latin glyphs, and they are exactly
             // what cosmic-text falls back to when the primary font lacks a
             // glyph.
-            if font.as_swash().charmap().map('m') == 0
+            //
+            // A fallback family is only asked for the glyphs the primary
+            // lacks, so it needs no 'm': an emoji font named as a fallback
+            // must load, or the system's fallback order picks a black and
+            // white symbol font for emoji such as U+2705.
+            if family_use == FamilyUse::Primary
+                && font.as_swash().charmap().map('m') == 0
                 && !allowed_bad_font_names.contains(&postscript_name.as_str())
             {
                 continue;
@@ -725,6 +749,11 @@ impl CosmicTextSystemState {
             } else {
                 let loaded_fonts = &self.loaded_fonts;
                 let covers = |id: FontId, ch: char| charmap_covers(loaded_fonts, id, ch);
+                let is_emoji_font = |id: FontId| {
+                    loaded_fonts
+                        .get(id.0)
+                        .is_some_and(|loaded| loaded.is_known_emoji_font)
+                };
                 compute_run_spans(
                     text,
                     offs,
@@ -732,6 +761,7 @@ impl CosmicTextSystemState {
                     run.font_id,
                     &properties.fallback_chain,
                     &covers,
+                    &is_emoji_font,
                 )
             };
 
@@ -1056,6 +1086,7 @@ fn compute_run_spans(
     primary: FontId,
     fallback_chain: &[(FontId, SharedString)],
     covers: &impl Fn(FontId, char) -> bool,
+    is_emoji_font: &impl Fn(FontId) -> bool,
 ) -> SmallVec<[RunSpan; 4]> {
     let mut spans = SmallVec::new();
     let run_end = run_offset + run_len;
@@ -1078,7 +1109,8 @@ fn compute_run_spans(
     for (grapheme_idx, grapheme) in run_text.grapheme_indices(true) {
         let abs = run_offset + grapheme_idx;
         let ch = grapheme.chars().next().unwrap_or('\0');
-        let next_slot = pick_covering_slot(ch, span_slot, primary, fallback_chain, covers);
+        let next_slot = emoji_slot(grapheme, ch, fallback_chain, covers, is_emoji_font)
+            .or_else(|| pick_covering_slot(ch, span_slot, primary, fallback_chain, covers));
         if next_slot == span_slot {
             continue;
         }
@@ -1114,6 +1146,73 @@ fn slot_font_id(
         None => primary,
         Some(ix) => fallback_chain[ix].0,
     }
+}
+
+/// The color emoji font in the chain for a grapheme shown as an emoji,
+/// even when the primary font has a glyph of its own: text fonts such as
+/// IBM Plex Sans draw U+274C as a black cross, where the emoji is red.
+fn emoji_slot(
+    grapheme: &str,
+    ch: char,
+    fallback_chain: &[(FontId, SharedString)],
+    covers: &impl Fn(FontId, char) -> bool,
+    is_emoji_font: &impl Fn(FontId) -> bool,
+) -> Option<usize> {
+    if !has_emoji_presentation(grapheme, ch) {
+        return None;
+    }
+    fallback_chain
+        .iter()
+        .position(|(id, _)| is_emoji_font(*id) && covers(*id, ch))
+}
+
+/// Whether a grapheme asks for emoji presentation: with U+FE0F, as a
+/// keycap, or as a character whose default presentation is emoji
+/// (`Emoji_Presentation=Yes`). Only the characters below U+1F000 are
+/// listed, since text fonts that cover the ones above are rare.
+fn has_emoji_presentation(grapheme: &str, ch: char) -> bool {
+    if grapheme.contains(['\u{FE0F}', '\u{20E3}']) {
+        return true;
+    }
+    if grapheme.contains('\u{FE0E}') {
+        return false;
+    }
+    matches!(
+        ch as u32,
+        0x231A..=0x231B
+            | 0x23E9..=0x23EC
+            | 0x23F0
+            | 0x23F3
+            | 0x25FD..=0x25FE
+            | 0x2614..=0x2615
+            | 0x2648..=0x2653
+            | 0x267F
+            | 0x2693
+            | 0x26A1
+            | 0x26AA..=0x26AB
+            | 0x26BD..=0x26BE
+            | 0x26C4..=0x26C5
+            | 0x26CE
+            | 0x26D4
+            | 0x26EA
+            | 0x26F2..=0x26F3
+            | 0x26F5
+            | 0x26FA
+            | 0x26FD
+            | 0x2705
+            | 0x270A..=0x270B
+            | 0x2728
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2795..=0x2797
+            | 0x27B0
+            | 0x27BF
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+    )
 }
 
 fn pick_covering_slot(
@@ -1197,6 +1296,14 @@ fn face_info_into_properties(
             cosmic_text::Stretch::UltraExpanded => font_kit::properties::Stretch::ULTRA_EXPANDED,
         },
     }
+}
+
+/// Whether a family is loaded to draw text, or only for the glyphs another
+/// family lacks.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum FamilyUse {
+    Primary,
+    Fallback,
 }
 
 fn check_is_known_emoji_font(postscript_name: &str) -> bool {
@@ -1751,6 +1858,43 @@ mod tests {
     }
 
     #[test]
+    fn emoji_presentation_prefers_the_emoji_font_over_the_primary() {
+        let primary = fid(0);
+        let fb = chain(&[1, 2]);
+        let covers = |_: FontId, _: char| true;
+        let is_emoji_font = |id: FontId| id == fid(2);
+        let text = "a\u{274C}b\u{2764}\u{FE0F}c\u{2764}1\u{FE0F}\u{20E3}\u{2B50}\u{FE0E}";
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &is_emoji_font);
+        let slots: Vec<_> = spans
+            .iter()
+            .map(|span| (&text[span.start..span.end], span.slot))
+            .collect();
+        assert_eq!(
+            slots,
+            [
+                ("a", None),
+                ("\u{274C}", Some(1)),
+                ("b", None),
+                ("\u{2764}\u{FE0F}", Some(1)),
+                ("c\u{2764}", None),
+                ("1\u{FE0F}\u{20E3}", Some(1)),
+                ("\u{2B50}\u{FE0E}", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn emoji_presentation_without_an_emoji_font_keeps_the_primary() {
+        let primary = fid(0);
+        let fb = chain(&[1]);
+        let covers = |_: FontId, _: char| true;
+        let text = "\u{2705}";
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_| false);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].slot, None);
+    }
+
+    #[test]
     fn slot_font_id_resolution() {
         let primary = fid(7);
         let fb = chain(&[10, 20]);
@@ -1765,7 +1909,7 @@ mod tests {
         let fb: SmallVec<[(FontId, SharedString); 4]> = SmallVec::new();
         let covers = |_: FontId, _: char| false;
         let text = "hello";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_| false);
         assert_eq!(spans.as_slice(), &[span(0, text.len(), None, primary)]);
     }
 
@@ -1782,7 +1926,7 @@ mod tests {
             }
         };
         let text = "a字b";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_| false);
         // '字' is 3 bytes so split is at 1 then 4.
         assert_eq!(
             spans.as_slice(),
@@ -1809,7 +1953,7 @@ mod tests {
         let text = "xx字y";
         let run_offset = 2;
         let run_len = text.len() - run_offset;
-        let spans = compute_run_spans(text, run_offset, run_len, primary, &fb, &covers);
+        let spans = compute_run_spans(text, run_offset, run_len, primary, &fb, &covers, &|_| false);
         assert_eq!(
             spans.as_slice(),
             &[span(2, 5, Some(0), fid(1)), span(5, 6, None, primary)]
@@ -1832,7 +1976,7 @@ mod tests {
         };
         // \u{0905} devanagari short a + \u{0902} candrabindu mark.
         let text = "\u{0905}\u{0902}";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_| false);
         assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
     }
 
@@ -1844,7 +1988,7 @@ mod tests {
         let covers = |id: FontId, ch: char| id == fid(1) && ch != '\u{200D}';
         // family zwj sequence woman zwj girl.
         let text = "\u{1F469}\u{200D}\u{1F467}";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_| false);
         assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
     }
 
@@ -1860,7 +2004,7 @@ mod tests {
             }
         };
         let text = "字字字";
-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_| false);
         assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
     }
 
@@ -1869,7 +2013,7 @@ mod tests {
         let primary = fid(0);
         let fb = chain(&[1]);
         let covers = |_: FontId, _: char| true;
-        let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers);
+        let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers, &|_| false);
         assert!(spans.is_empty());
     }
 }
