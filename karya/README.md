@@ -8,8 +8,8 @@ Linux and the web, frame pacing. The plan of record is section 4.3 of
 ## Rules
 
 - Each patch branch starts at the Zed commit that a `gpui-pre` release was cut
-  from (read `zed-rev` in that release's `Cargo.toml`; 0.3.12 is
-  `d2a4fb6ded7c470be25d1541281da3882495b65b`).
+  from (read `zed-rev` in that release's `Cargo.toml`; 0.3.16 is
+  `344bcda06a42124147911e689684d48a8853ef6b`).
 - Patches are additive: new formats, new surface kinds, opt-in modes. Anything
   that builds on gpui-pre must build on ours.
 - Every patch is also proposed to Zed. When Zed merges it, it is dropped here.
@@ -20,13 +20,15 @@ Linux and the web, frame pacing. The plan of record is section 4.3 of
 
 The patched crates are published as the branch `crates/gpui-pre-<version>`
 of this repo, with the gpui-pre names and versions. An app or workspace
-patches the crates that branch holds (today `gpui-pre-apple` and
-`gpui-pre-macos`):
+patches the crates that branch holds (today `gpui-pre`, `gpui-pre-apple`,
+`gpui-pre-macos` and `gpui-pre-wgpu`):
 
 ```toml
 [patch.crates-io]
-gpui-pre-apple = { git = "https://github.com/karyalabs/zed", branch = "crates/gpui-pre-0.3.12" }
-gpui-pre-macos = { git = "https://github.com/karyalabs/zed", branch = "crates/gpui-pre-0.3.12" }
+gpui-pre = { git = "https://github.com/karyalabs/zed", branch = "crates/gpui-pre-0.3.16-perf" }
+gpui-pre-apple = { git = "https://github.com/karyalabs/zed", branch = "crates/gpui-pre-0.3.16-perf" }
+gpui-pre-macos = { git = "https://github.com/karyalabs/zed", branch = "crates/gpui-pre-0.3.16-perf" }
+gpui-pre-wgpu = { git = "https://github.com/karyalabs/zed", branch = "crates/gpui-pre-0.3.16-perf" }
 ```
 
 gpui-kit, gpuicn and anything else built on gpui-pre then compile against
@@ -37,10 +39,13 @@ gpui-pre for its users.
 After merging a patch into `gpui-pre/<version>`, publish the crates again:
 
 ```sh
-karya/publish.sh 0.3.12
+karya/publish.sh 0.3.16 crates/gpui-pre-0.3.16-perf
 ```
 
-To try a branch without publishing, `karya/gpui-pre.py --version 0.3.12
+The second argument names the branch; without it the script pushes
+`crates/gpui-pre-<version>`.
+
+To try a branch without publishing, `karya/gpui-pre.py --version 0.3.16
 --out <folder>` writes the crates locally (gpui-av's `scripts/karya-gpui`
 does this for any ref).
 
