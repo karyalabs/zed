@@ -84,7 +84,7 @@ def git(*args: str) -> str:
 
 def apply(diff: str, cwd: pathlib.Path, strip: int) -> None:
     subprocess.run(
-        ["patch", f"-p{strip}", "--batch", "--forward", "--quiet"],
+        ["patch", f"-p{strip}", "--batch", "--forward", "--quiet", "--no-backup-if-mismatch"],
         input=diff, text=True, check=True, cwd=cwd,
     )
 
