@@ -21,32 +21,38 @@ const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 
-/// Shader variant for backends with storage buffer support.
-const STORAGE_BUFFER_SHADERS: &str = concat!(
-    include_str!("shaders.wgsl"),
-    include_str!("shaders_storage.wgsl"),
-);
+// The shader programs are joined at runtime rather than with `concat!`, so
+// that the binary carries `shaders.wgsl` once instead of once per program.
+const SHADERS_COMMON: &str = include_str!("shaders.wgsl");
+/// Instance data from storage buffers.
+const SHADERS_STORAGE: &str = include_str!("shaders_storage.wgsl");
+/// Instance data from textures, for adapters without storage buffers (WebGL2
+/// and some OpenGL ES drivers).
+const SHADERS_WEBGL: &str = include_str!("shaders_webgl.wgsl");
+/// Subpixel text rendering requires dual-source blending, so it gets its own
+/// program.
+const SHADERS_SUBPIXEL: &str = include_str!("shaders_subpixel.wgsl");
+const DUAL_SOURCE_BLENDING_DIRECTIVE: &str = "enable dual_source_blending;\n";
 
-/// Shader variant for adapters without storage buffers (WebGL2 and some OpenGL ES drivers).
-const WEBGL_SHADERS: &str = concat!(
-    include_str!("shaders.wgsl"),
-    include_str!("shaders_webgl.wgsl"),
-);
-
-/// Subpixel text rendering requires dual-source blending, so it gets its own variants.
-const SUBPIXEL_STORAGE_BUFFER_SHADERS: &str = concat!(
-    "enable dual_source_blending;\n",
-    include_str!("shaders.wgsl"),
-    include_str!("shaders_storage.wgsl"),
-    include_str!("shaders_subpixel.wgsl"),
-);
-
-const SUBPIXEL_WEBGL_SHADERS: &str = concat!(
-    "enable dual_source_blending;\n",
-    include_str!("shaders.wgsl"),
-    include_str!("shaders_webgl.wgsl"),
-    include_str!("shaders_subpixel.wgsl"),
-);
+/// The WGSL source of one shader program.
+fn shader_source(uses_texture_instance_data: bool, subpixel: bool) -> String {
+    let instance_data = if uses_texture_instance_data {
+        SHADERS_WEBGL
+    } else {
+        SHADERS_STORAGE
+    };
+    let pieces: &[&str] = if subpixel {
+        &[
+            DUAL_SOURCE_BLENDING_DIRECTIVE,
+            SHADERS_COMMON,
+            instance_data,
+            SHADERS_SUBPIXEL,
+        ]
+    } else {
+        &[SHADERS_COMMON, instance_data]
+    };
+    pieces.concat()
+}
 
 fn least_common_multiple(left: u64, right: u64) -> u64 {
     let mut first = left;
@@ -754,20 +760,19 @@ impl WgpuRendererCore {
         }
         let dual_source_blending = dual_source_blending && device_has_feature;
 
-        let (shader_source, subpixel_shader_source) = if uses_texture_instance_data {
-            (WEBGL_SHADERS, SUBPIXEL_WEBGL_SHADERS)
-        } else {
-            (STORAGE_BUFFER_SHADERS, SUBPIXEL_STORAGE_BUFFER_SHADERS)
-        };
         let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gpui_shaders"),
-            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                shader_source(uses_texture_instance_data, false).into(),
+            ),
         });
 
         let subpixel_shader_module = if dual_source_blending {
             Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("gpui_subpixel_shaders"),
-                source: wgpu::ShaderSource::Wgsl(subpixel_shader_source.into()),
+                source: wgpu::ShaderSource::Wgsl(
+                    shader_source(uses_texture_instance_data, true).into(),
+                ),
             }))
         } else {
             None
@@ -3086,32 +3091,65 @@ mod tests {
         Ok(())
     }
 
+    /// The programs as they were embedded with `concat!` before
+    /// `shader_source` joined them at runtime.
+    const STORAGE_BUFFER_SHADERS: &str = concat!(
+        include_str!("shaders.wgsl"),
+        include_str!("shaders_storage.wgsl"),
+    );
+    const WEBGL_SHADERS: &str = concat!(
+        include_str!("shaders.wgsl"),
+        include_str!("shaders_webgl.wgsl"),
+    );
+    const SUBPIXEL_STORAGE_BUFFER_SHADERS: &str = concat!(
+        "enable dual_source_blending;\n",
+        include_str!("shaders.wgsl"),
+        include_str!("shaders_storage.wgsl"),
+        include_str!("shaders_subpixel.wgsl"),
+    );
+    const SUBPIXEL_WEBGL_SHADERS: &str = concat!(
+        "enable dual_source_blending;\n",
+        include_str!("shaders.wgsl"),
+        include_str!("shaders_webgl.wgsl"),
+        include_str!("shaders_subpixel.wgsl"),
+    );
+
+    #[test]
+    fn shader_source_matches_concatenated_programs() {
+        assert_eq!(shader_source(false, false), STORAGE_BUFFER_SHADERS);
+        assert_eq!(shader_source(true, false), WEBGL_SHADERS);
+        assert_eq!(shader_source(false, true), SUBPIXEL_STORAGE_BUFFER_SHADERS);
+        assert_eq!(shader_source(true, true), SUBPIXEL_WEBGL_SHADERS);
+    }
+
     #[test]
     fn webgl_shader_is_valid_wgsl_without_storage_buffers() {
-        assert!(!WEBGL_SHADERS.contains("var<storage"));
-        validate_wgsl(WEBGL_SHADERS, naga::valid::Capabilities::empty());
+        let source = shader_source(true, false);
+        assert!(!source.contains("var<storage"));
+        validate_wgsl(&source, naga::valid::Capabilities::empty());
     }
 
     #[test]
     fn storage_buffer_shader_is_valid_wgsl() {
-        validate_wgsl(STORAGE_BUFFER_SHADERS, naga::valid::Capabilities::empty());
+        validate_wgsl(
+            &shader_source(false, false),
+            naga::valid::Capabilities::empty(),
+        );
     }
 
     #[test]
     fn subpixel_storage_buffer_shader_is_valid_wgsl() {
         validate_wgsl(
-            SUBPIXEL_STORAGE_BUFFER_SHADERS,
+            &shader_source(false, true),
             naga::valid::Capabilities::DUAL_SOURCE_BLENDING,
         );
     }
 
     #[test]
     fn subpixel_webgl_shader_is_valid_wgsl_without_storage_buffers() {
-        assert!(!SUBPIXEL_WEBGL_SHADERS.contains("var<storage"));
-        validate_wgsl(
-            SUBPIXEL_WEBGL_SHADERS,
-            naga::valid::Capabilities::DUAL_SOURCE_BLENDING,
-        );
+        let source = shader_source(true, true);
+        assert!(!source.contains("var<storage"));
+        validate_wgsl(&source, naga::valid::Capabilities::DUAL_SOURCE_BLENDING);
     }
 
     fn validate_wgsl(source: &str, capabilities: naga::valid::Capabilities) {
