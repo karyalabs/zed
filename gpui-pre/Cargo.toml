@@ -370,21 +370,15 @@ default-features = false
 
 [dependencies.image]
 version = "0.25.1"
+# karyalabs/zed: the web build decodes only the formats browsers show;
+# the rest are added for native targets below (keeps the wasm smaller).
 features = [
     "bmp",
-    "dds",
-    "exr",
-    "ff",
     "gif",
-    "hdr",
     "ico",
     "jpeg",
     "png",
-    "pnm",
-    "qoi",
     "rayon",
-    "tga",
-    "tiff",
     "webp",
 ]
 default-features = false
@@ -628,6 +622,20 @@ optional = true
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies.async-channel]
 version = "2.5"
 features = ["std"]
+default-features = false
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies.image]
+version = "0.25.1"
+features = [
+    "dds",
+    "exr",
+    "ff",
+    "hdr",
+    "pnm",
+    "qoi",
+    "tga",
+    "tiff",
+]
 default-features = false
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies.pollster]
